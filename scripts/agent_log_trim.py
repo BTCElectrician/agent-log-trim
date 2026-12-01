@@ -244,26 +244,10 @@ def open_paths():
     """Paths of files that this user's running programs have open, or None when that
     cannot be found out (then nothing is trimmed)."""
     if sys.platform.startswith('linux'):
-        found = set()
-        uid = os.getuid()
         try:
-            pids = [p for p in os.listdir('/proc') if p.isdigit()]
+            return set(_linux_open_files())
         except OSError:
             return None
-        for pid in pids:
-            try:
-                if os.stat(f'/proc/{pid}').st_uid != uid:
-                    continue
-                for fd in os.listdir(f'/proc/{pid}/fd'):
-                    try:
-                        found.add(os.readlink(f'/proc/{pid}/fd/{fd}'))
-                    except OSError:
-                        continue
-            except FileNotFoundError:
-                continue
-            except PermissionError:
-                return None
-        return found
     lsof = shutil.which('lsof')
     if not lsof:
         return None
@@ -277,15 +261,65 @@ def open_paths():
     return {ln[1:] for ln in r.stdout.splitlines() if ln.startswith('n')}
 
 
+def _linux_open_files(skip_pid=None):
+    """Targets of the files this user's running programs have open, from /proc. Raises
+    OSError when /proc cannot be read. A program whose open files Linux will not show to
+    this user (one started with raised privileges, such as a setuid helper) is passed over:
+    coding agents do not run that way, and refusing because of one would stop the tool on
+    any Linux machine running one."""
+    uid = os.getuid()
+    for pid in os.listdir('/proc'):
+        if not pid.isdigit() or int(pid) == skip_pid:
+            continue
+        try:
+            if os.stat(f'/proc/{pid}').st_uid != uid:
+                continue
+            fds = os.listdir(f'/proc/{pid}/fd')
+        except (FileNotFoundError, PermissionError):
+            continue
+        for fd in fds:
+            try:
+                yield os.readlink(f'/proc/{pid}/fd/{fd}')
+            except OSError:
+                continue
+
+
+def open_now(path):
+    """Whether another running program has this one file open right now: True, False, or
+    None when that cannot be found out. This program's own handles do not count."""
+    me = os.getpid()
+    names = {str(path), os.path.realpath(path)}
+    if sys.platform.startswith('linux'):
+        try:
+            return any(f in names for f in _linux_open_files(skip_pid=me))
+        except OSError:
+            return None
+    lsof = shutil.which('lsof')
+    if not lsof:
+        return None
+    try:
+        r = subprocess.run([lsof, '-n', '-P', '-w', '-Fp', '--', os.path.realpath(path)],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    pids = {ln[1:] for ln in r.stdout.splitlines() if ln.startswith('p')}
+    if r.returncode == 1 and not pids and not r.stderr.strip():
+        return False
+    if r.returncode != 0:
+        return None
+    return bool(pids - {str(me)})
+
 # ---------------------------------------------------------------- trimming one file
 
 class Skip(Exception):
     """This file is left exactly as it was."""
 
 
-def trim_file(path, when, check_open=None):
+def trim_file(path, when, check_open=None, open_at_swap=None):
     """Rewrite one Claude Code log without its screenshots. Returns bytes freed.
 
+    check_open is the run's first look at open files; open_at_swap asks again about this one
+    file just before it is swapped (True, False, or None when that cannot be found out).
     Raises Skip when anything is unexpected; the original is then untouched."""
     st0 = os.lstat(path)
     if not stat.S_ISREG(st0.st_mode):
@@ -344,6 +378,12 @@ def trim_file(path, when, check_open=None):
             raise Skip('it changed while it was being trimmed')
         if check_open is not None and check_open(str(path)):
             raise Skip('a program opened it while it was being trimmed')
+        if open_at_swap is not None:
+            now_open = open_at_swap(path)
+            if now_open is None:
+                raise Skip('could not check whether a program has it open')
+            if now_open:
+                raise Skip('a program opened it while it was being trimmed')
         # Keep its times: other tools judge whether a chat is recent by them.
         os.utime(tmp, ns=(st0.st_atime_ns, st0.st_mtime_ns))
         os.replace(tmp, path)
@@ -456,7 +496,7 @@ def cmd_trim(args):
     done, skipped, freed = [], [], 0
     for p, _b in candidates:
         try:
-            n = trim_file(p, when, is_open)
+            n = trim_file(p, when, is_open, open_now)
         except Skip as e:
             skipped.append({'path': str(p), 'why': str(e)})
             continue

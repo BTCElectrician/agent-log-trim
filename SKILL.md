@@ -45,8 +45,10 @@ python3 <this-skill>/scripts/agent_log_trim.py trim --confirm       # after the 
 `--older-than N` (default 7, at least 2) limits it to chats not touched for N
 days. What it does with each chat:
 
-- Skips any chat a running program has open. If open files cannot be listed
-  at all, it refuses and changes nothing.
+- Skips any chat a running program has open, checked at the start and again
+  for each chat just before it is swapped. If open files cannot be listed at
+  all, it refuses and changes nothing; if one chat cannot be checked, that
+  chat is left alone.
 - Writes the trimmed chat to a new file beside it and checks every changed
   line: valid JSON, identical to the original except where pictures were.
   Lines without pictures are copied byte for byte. A line it cannot read

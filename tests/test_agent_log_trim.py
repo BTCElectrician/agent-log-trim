@@ -8,6 +8,8 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -270,6 +272,44 @@ class ReviewFindingTests(Base):
         data = p.read_bytes()
         self.assertNotIn(BIG.encode(), data)
         self.assertEqual(data.count(b'\r\n'), 2)
+
+
+class OpenedLaterTests(Base):
+    """A program that opens a chat after the run's first look at open files must still stop
+    that chat being swapped. Uses a real second process and the real open-file check."""
+
+    def hold_open(self, path):
+        proc = subprocess.Popen([sys.executable, '-c',
+                                 'import sys, time\nf = open(sys.argv[1], "rb")\n'
+                                 'print("ready", flush=True)\ntime.sleep(60)', str(path)],
+                                stdout=subprocess.PIPE, text=True)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        self.assertEqual(proc.stdout.readline().strip(), 'ready')
+        return proc
+
+    def test_chat_opened_after_the_first_look_is_skipped(self):
+        p = self.log('a.jsonl', [tool_result_with_image()])
+        data = p.read_bytes()
+        self.hold_open(p)
+        rc, out = self.trim(open_paths=set())   # the first look saw nothing open
+        self.assertIn('a program opened it', out)
+        self.assertEqual(p.read_bytes(), data)
+
+    def test_own_handle_does_not_count_as_open(self):
+        p = self.log('a.jsonl', [tool_result_with_image()])
+        with open(p, 'rb'):
+            self.assertIs(alt.open_now(p), False)
+        self.hold_open(p)
+        self.assertIs(alt.open_now(p), True)
+
+    def test_unknown_open_state_at_the_swap_leaves_the_chat(self):
+        p = self.log('a.jsonl', [tool_result_with_image()])
+        data = p.read_bytes()
+        with mock.patch.object(alt, 'open_now', return_value=None):
+            rc, out = self.trim()
+        self.assertIn('could not check', out)
+        self.assertEqual(p.read_bytes(), data)
 
 
 class ScanTests(Base):

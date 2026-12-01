@@ -63,8 +63,12 @@ pictures any more.
 
 - **It never deletes a chat.** Only the pictures inside older ones.
 - **It never touches a chat in use.** Chats changed in the last 7 days (at
-  least 2) are skipped, and so is any chat a running program has open. If
-  it cannot list open files, it refuses and changes nothing.
+  least 2) are skipped, and so is any chat a running program has open. That
+  is checked once at the start and again for each chat just before it is
+  swapped, so a chat you reopen mid-run is left alone. If it cannot list open
+  files, it refuses and changes nothing. On Linux it reads `/proc`, which does
+  not show the open files of programs started with raised privileges (such
+  as setuid helpers); those are passed over.
 - **It changes nothing it cannot check.** Each trimmed chat is written next to
   the original and compared line by line: same number of lines, every line
   valid, nothing different except the pictures. Lines without pictures are
