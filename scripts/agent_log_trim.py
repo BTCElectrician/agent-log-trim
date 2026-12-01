@@ -244,26 +244,10 @@ def open_paths():
     """Paths of files that this user's running programs have open, or None when that
     cannot be found out (then nothing is trimmed)."""
     if sys.platform.startswith('linux'):
-        found = set()
-        uid = os.getuid()
         try:
-            pids = [p for p in os.listdir('/proc') if p.isdigit()]
+            return set(_linux_open_files())
         except OSError:
             return None
-        for pid in pids:
-            try:
-                if os.stat(f'/proc/{pid}').st_uid != uid:
-                    continue
-                for fd in os.listdir(f'/proc/{pid}/fd'):
-                    try:
-                        found.add(os.readlink(f'/proc/{pid}/fd/{fd}'))
-                    except OSError:
-                        continue
-            except FileNotFoundError:
-                continue
-            except PermissionError:
-                return None
-        return found
     lsof = shutil.which('lsof')
     if not lsof:
         return None
@@ -277,6 +261,28 @@ def open_paths():
     return {ln[1:] for ln in r.stdout.splitlines() if ln.startswith('n')}
 
 
+def _linux_open_files(skip_pid=None):
+    """Targets of the files this user's running programs have open, from /proc. Raises
+    OSError when /proc cannot be read. A program whose open files Linux will not show to
+    this user (one started with raised privileges, such as a setuid helper) is passed over:
+    coding agents do not run that way, and refusing because of one would stop the tool on
+    any Linux machine running one."""
+    uid = os.getuid()
+    for pid in os.listdir('/proc'):
+        if not pid.isdigit() or int(pid) == skip_pid:
+            continue
+        try:
+            if os.stat(f'/proc/{pid}').st_uid != uid:
+                continue
+            fds = os.listdir(f'/proc/{pid}/fd')
+        except (FileNotFoundError, PermissionError):
+            continue
+        for fd in fds:
+            try:
+                yield os.readlink(f'/proc/{pid}/fd/{fd}')
+            except OSError:
+                continue
+
 
 def open_now(path):
     """Whether another running program has this one file open right now: True, False, or
@@ -284,26 +290,10 @@ def open_now(path):
     me = os.getpid()
     names = {str(path), os.path.realpath(path)}
     if sys.platform.startswith('linux'):
-        uid = os.getuid()
         try:
-            pids = [p for p in os.listdir('/proc') if p.isdigit() and int(p) != me]
+            return any(f in names for f in _linux_open_files(skip_pid=me))
         except OSError:
             return None
-        for pid in pids:
-            try:
-                if os.stat(f'/proc/{pid}').st_uid != uid:
-                    continue
-                for fd in os.listdir(f'/proc/{pid}/fd'):
-                    try:
-                        if os.readlink(f'/proc/{pid}/fd/{fd}') in names:
-                            return True
-                    except OSError:
-                        continue
-            except FileNotFoundError:
-                continue
-            except PermissionError:
-                return None
-        return False
     lsof = shutil.which('lsof')
     if not lsof:
         return None
