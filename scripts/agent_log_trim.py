@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 """agent-log-trim: free disk space taken by screenshots saved inside coding-agent chat logs.
 
-Claude Code saves every screenshot and image it reads inside the chat's log file, as text
-(base64), and often twice. Over weeks that is gigabytes. This tool keeps every word of a
+Claude Code and Codex save every screenshot and image the agent reads inside the chat's log
+file, as text (base64). Over weeks that is gigabytes. This tool keeps every word of a
 chat and replaces only the saved pictures in older chats with a one-line placeholder, so
 the chat still opens, resumes and can be searched.
 
 Commands
   scan   Read-only. How much space the chat logs take, how much of it is screenshots,
          and how much `trim` would free. Measures Claude Code and Codex.
-  trim   Replaces screenshots in Claude Code chats not touched for --older-than days
-         (default 7). A dry run unless --confirm is given. Each file is rewritten next to
-         itself, checked line by line, and swapped in only if nothing else changed it
-         meanwhile; its modified time is kept. Codex chats are measured, never changed.
+  trim   Replaces screenshots in chats not touched for --older-than days (default 7): Claude
+         Code logs, and Codex logs Codex has already compressed (every line keeps its exact
+         length there, because Codex's own index points into the file). A dry run unless
+         --confirm is given. Each file is rewritten next to itself, checked line by line,
+         and swapped in only if nothing else changed it meanwhile; its modified time is kept.
 
 Standard library only. macOS and Linux.
 """
@@ -20,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -231,10 +233,10 @@ def cmd_scan(args):
           f'from {c["trimmable_files"]} logs (dry run first; nothing is changed by scan).')
     if c['unreadable']:
         print(f'  {c["unreadable"]} logs could not be read and are not counted.')
-    print(f'Codex chats: {x["files"]} logs, {gb(x["bytes"])}, of which lines holding screenshots '
-          f'{gb(x["images"])} (measured only; this version does not change Codex logs).')
+    print(f'Codex chats: {x["files"]} logs, {gb(x["bytes"])} on disk.')
     if x['compressed_files']:
-        print(f'  {x["compressed_files"]} archived Codex logs are already compressed by Codex and were not opened.')
+        print(f'  {x["compressed_files"]} of them are compressed by Codex; trim\'s dry run measures the pictures '
+              'inside those. Plain Codex logs are never changed (they would not get smaller).')
     return 0
 
 
@@ -443,6 +445,196 @@ def _fsync_dir(path):
         os.close(fd)
 
 
+# ---------------------------------------------------------------- Codex chats
+
+# Codex keeps an index of each chat (thread_history_1.sqlite) that records byte positions
+# inside the chat's log. So a Codex log is never made shorter: each picture becomes a short
+# text item and the line is padded with spaces outside any string (which JSON ignores) back
+# to its exact length. Every line keeps its length and every position stays right. Only
+# logs Codex has already compressed (.jsonl.zst) are changed: there the padding compresses
+# to almost nothing, so the space comes back. Plain Codex logs would not get smaller.
+
+def _codex_data_image(o):
+    url = o.get('image_url') if isinstance(o, dict) else None
+    return (o.get('type') == 'input_image' and set(o) <= {'type', 'image_url', 'detail'}
+            and isinstance(url, str) and url.startswith('data:image/') and ';base64,' in url[:80])
+
+
+def strip_codex_images(obj, text):
+    """Return (new object, bytes of image data removed). Replaces every Codex item
+    {"type": "input_image", "image_url": "data:image/...;base64,...", "detail": ...} with
+    {"type": "input_text", "text": text}. Nothing else changes."""
+    removed = 0
+
+    def walk(o):
+        nonlocal removed
+        if isinstance(o, dict):
+            if _codex_data_image(o):
+                removed += len(o['image_url'])
+                return {'type': 'input_text', 'text': text}
+            return {k: walk(v) for k, v in o.items()}
+        if isinstance(o, list):
+            return [walk(v) for v in o]
+        return o
+
+    return walk(obj), removed
+
+
+def _codex_without_images(obj, text):
+    if isinstance(obj, dict):
+        if _codex_data_image(obj) or obj == {'type': 'input_text', 'text': text}:
+            return {'type': 'input_image'}
+        return {k: _codex_without_images(v, text) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_codex_without_images(v, text) for v in obj]
+    return obj
+
+
+def codex_same_apart_from_images(before, after, text):
+    return _codex_without_images(before, text) == _codex_without_images(after, text)
+
+
+def same_length_line(line, new):
+    """`new` written as JSON and padded with spaces before its closing brace to the exact
+    byte length of `line` (line ending kept). Raises Skip if it cannot be done."""
+    ending = b'\r\n' if line.endswith(b'\r\n') else b'\n' if line.endswith(b'\n') else b''
+    body_len = len(line) - len(ending)
+    try:
+        out = json.dumps(new, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    except UnicodeEncodeError:
+        out = json.dumps(new, ensure_ascii=True, separators=(',', ':')).encode('ascii')
+    if not out.endswith(b'}') or len(out) > body_len:
+        raise Skip('a line would not fit in its old length')
+    return out[:-1] + b' ' * (body_len - len(out)) + b'}' + ending
+
+
+def trim_codex_lines(src, dst, text):
+    """Copy a Codex log from src to dst (binary files) with its pictures replaced, every line
+    the same length. Returns (bytes of picture data removed, sha256 of what was written)."""
+    h = hashlib.sha256()
+    removed_total = 0
+    for n, line in enumerate(src, 1):
+        out = line
+        if CODEX_MARKER in line:
+            try:
+                rec = json.loads(line, object_pairs_hook=_no_repeated_keys)
+            except RepeatedKey:
+                raise Skip(f'line {n} repeats a key')
+            except (ValueError, RecursionError):
+                raise Skip(f'line {n} is not valid JSON')
+            new, removed = strip_codex_images(rec, text)
+            if removed:
+                if not codex_same_apart_from_images(rec, new, text):
+                    raise Skip(f'line {n} would change beyond its screenshots')
+                out = same_length_line(line, new)
+                if len(out) != len(line) or json.loads(out) != new:
+                    raise Skip(f'line {n} did not survive a round trip')
+                removed_total += removed
+        dst.write(out)
+        h.update(out)
+    return removed_total, h.hexdigest()
+
+
+def _zstd():
+    return shutil.which('zstd')
+
+
+def _sha256_of_zst(zstd, path):
+    h = hashlib.sha256()
+    with subprocess.Popen([zstd, '-dc', '--', str(path)], stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as p:
+        for chunk in iter(lambda: p.stdout.read(1 << 20), b''):
+            h.update(chunk)
+        rc = p.wait()
+    return h.hexdigest() if rc == 0 else None
+
+
+def trim_codex_file(path, when, check_open=None, open_at_swap=None):
+    """Replace the pictures in one compressed Codex log (.jsonl.zst) without changing the
+    length of any line. Returns bytes freed. Raises Skip when anything is unexpected; the
+    original is then untouched."""
+    zstd = _zstd()
+    if not zstd:
+        raise Skip('the zstd program is not installed')
+    st0 = os.lstat(path)
+    if not stat.S_ISREG(st0.st_mode):
+        raise Skip('not a regular file')
+    if check_open is not None and check_open(str(path)):
+        raise Skip('a program has it open')
+    text = placeholder(when)
+    work = tempfile.mkdtemp(prefix=f'.{path.name}.', suffix=f'.{TOOL}', dir=str(path.parent))
+    raw, raw2, packed = (os.path.join(work, n) for n in ('in.jsonl', 'out.jsonl', 'out.jsonl.zst'))
+    try:
+        with open(raw, 'wb') as fh:
+            if subprocess.run([zstd, '-dc', '--', str(path)], stdout=fh,
+                              stderr=subprocess.DEVNULL).returncode != 0:
+                raise Skip('could not be decompressed')
+        with open(raw, 'rb') as src, open(raw2, 'wb') as dst:
+            removed, digest = trim_codex_lines(src, dst, text)
+        if not removed:
+            raise Skip('no screenshots')
+        if os.path.getsize(raw2) != os.path.getsize(raw):
+            raise Skip('its length would change')
+        if subprocess.run([zstd, '-q', '-3', '--no-check', '-o', packed, '--', raw2],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+            raise Skip('could not be compressed again')
+        if _sha256_of_zst(zstd, packed) != digest:
+            raise Skip('the compressed copy did not unpack to the same text')
+        new_size = os.path.getsize(packed)
+        if new_size >= st0.st_size:
+            raise Skip('it would not get smaller')
+        os.chmod(packed, stat.S_IMODE(st0.st_mode))
+        st1 = os.lstat(path)
+        if (st1.st_ino, st1.st_dev, st1.st_size, st1.st_mtime_ns) != \
+                (st0.st_ino, st0.st_dev, st0.st_size, st0.st_mtime_ns):
+            raise Skip('it changed while it was being trimmed')
+        if check_open is not None and check_open(str(path)):
+            raise Skip('a program opened it while it was being trimmed')
+        if open_at_swap is not None:
+            now_open = open_at_swap(path)
+            if now_open is None:
+                raise Skip('could not check whether a program has it open')
+            if now_open:
+                raise Skip('a program opened it while it was being trimmed')
+        os.utime(packed, ns=(st0.st_atime_ns, st0.st_mtime_ns))
+        os.replace(packed, path)
+        _fsync_dir(path.parent)
+        return st0.st_size - new_size
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def measure_codex_zst(path):
+    """(compressed bytes, estimated bytes a trim would free) for one .jsonl.zst Codex log, by
+    unpacking it as a stream: its size times the share of its text that is pictures. None when
+    it cannot be read."""
+    zstd = _zstd()
+    if not zstd:
+        return None
+    raw = pic = 0
+    try:
+        size = os.path.getsize(path)
+        with subprocess.Popen([zstd, '-dc', '--', str(path)], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL) as proc:
+            for line in proc.stdout:
+                raw += len(line)
+                if CODEX_MARKER in line:
+                    try:
+                        _new, removed = strip_codex_images(json.loads(line), '')
+                    except (ValueError, RecursionError):
+                        continue
+                    pic += removed
+            if proc.wait() != 0:
+                return None
+    except OSError:
+        return None
+    return size, int(size * pic / raw) if raw else 0
+
+
+def codex_trimmable(path):
+    return path.name.endswith('.jsonl.zst')
+
+
 # ---------------------------------------------------------------- trim command
 
 def state_dir(home):
@@ -478,6 +670,17 @@ def cmd_trim(args):
         if m and m[1]:
             candidates.append((p, m[1]))
     total = sum(b for _p, b in candidates)
+    codex, plain_codex = [], 0
+    have_zstd = bool(_zstd())
+    for p in codex_logs(home):
+        a = age_days(p, now)
+        if a is None or a < args.older_than:
+            continue
+        if not codex_trimmable(p):
+            plain_codex += 1
+            continue
+        if have_zstd:
+            codex.append(p)
     if not args.confirm:
         print(f'Dry run: {len(candidates)} Claude Code chat logs older than {args.older_than:g} days hold '
               f'{total / 1e9:.2f} GB of screenshots. Nothing was changed.')
@@ -485,6 +688,15 @@ def cmd_trim(args):
             print(f'  {b / 1e6:8.1f} MB  {p}')
         if len(candidates) > 10:
             print(f'  ... and {len(candidates) - 10} more')
+        if not have_zstd:
+            print('Codex: the zstd program is not installed, so compressed Codex chats are left alone.')
+        elif codex:
+            est = [m for m in (measure_codex_zst(p) for p in codex) if m and m[1]]
+            print(f'Codex: {len(est)} compressed chat logs older than {args.older_than:g} days hold pictures; '
+                  f'trimming them would free about {sum(e for _s, e in est) / 1e9:.2f} GB.')
+        if plain_codex:
+            print(f'  {plain_codex} older Codex logs are not compressed yet and are left alone (they would not '
+                  'get smaller; Codex compresses older chats itself).')
         print('Run again with --confirm to trim them.')
         return 0
     opened = open_paths()
@@ -494,11 +706,13 @@ def cmd_trim(args):
         return 2
     is_open = lambda path: path in opened or os.path.realpath(path) in opened  # noqa: E731
     done, skipped, freed = [], [], 0
-    for p, _b in candidates:
+    jobs = [(p, trim_file) for p, _b in candidates] + [(p, trim_codex_file) for p in codex]
+    for p, trim_one in jobs:
         try:
-            n = trim_file(p, when, is_open, open_now)
+            n = trim_one(p, when, is_open, open_now)
         except Skip as e:
-            skipped.append({'path': str(p), 'why': str(e)})
+            if str(e) != 'no screenshots':
+                skipped.append({'path': str(p), 'why': str(e)})
             continue
         except OSError as e:
             skipped.append({'path': str(p), 'why': f'could not be rewritten ({e.strerror or e})'})
