@@ -27,7 +27,7 @@ On the maintainer's Mac, on 2026-12-01:
 | | Size | Screenshots inside |
 | --- | --- | --- |
 | Claude Code chat logs | 12.25 GB | 7.61 GB |
-| Codex chat logs (2026-12-02) | 10.64 GB | about 3.55 GB could come out of 810 compressed logs older than a week (dry run, 2026-12-02) |
+| Codex chat logs (2026-12-02) | 10.64 GB | trim took 4.46 GB of pictures out of 801 compressed logs older than a week (the dry run had estimated 3.55 GB) |
 
 Deleting old chats frees space but loses them: they can no longer be resumed
 or searched. Most of the space is the pictures, not the words.
