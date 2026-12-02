@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -204,7 +205,7 @@ class TrimTests(Base):
         self.assertEqual(rc, 2)
         self.assertIn('at least 2', out)
 
-    def test_codex_logs_are_never_changed(self):
+    def test_plain_codex_logs_are_never_changed(self):
         cx = self.home / '.codex' / 'sessions' / '2026' / '11' / '01'
         cx.mkdir(parents=True)
         p = cx / 'rollout-x.jsonl'
@@ -283,6 +284,7 @@ class OpenedLaterTests(Base):
                                  'import sys, time\nf = open(sys.argv[1], "rb")\n'
                                  'print("ready", flush=True)\ntime.sleep(60)', str(path)],
                                 stdout=subprocess.PIPE, text=True)
+        self.addCleanup(proc.stdout.close)
         self.addCleanup(proc.wait)
         self.addCleanup(proc.kill)
         self.assertEqual(proc.stdout.readline().strip(), 'ready')
@@ -310,6 +312,126 @@ class OpenedLaterTests(Base):
             rc, out = self.trim()
         self.assertIn('could not check', out)
         self.assertEqual(p.read_bytes(), data)
+
+
+RANDOM_PICTURE = __import__('base64').b64encode(os.urandom(150_000)).decode()  # does not compress, like a real one
+DATA_URL = 'data:image/png;base64,' + RANDOM_PICTURE
+
+
+def codex_lines():
+    """The shapes Codex writes: a tool's screenshot in a function_call_output, a pasted picture
+    in a user message, a picture given by web address, and plain text, with Codex's spacing."""
+    return [
+        {'timestamp': 't1', 'type': 'session_meta', 'payload': {'id': 'x', 'cwd': '/w'}},
+        {'timestamp': 't2', 'type': 'response_item', 'payload': {'type': 'function_call_output', 'call_id': 'c1',
+         'output': [{'type': 'input_text', 'text': 'shot taken'},
+                    {'type': 'input_image', 'image_url': DATA_URL, 'detail': 'auto'}]}},
+        {'timestamp': 't3', 'type': 'response_item', 'payload': {'type': 'message', 'role': 'user',
+         'content': [{'type': 'input_text', 'text': 'what is wrong, caf\u00e9?'},
+                     {'type': 'input_image', 'image_url': DATA_URL}]}},
+        {'timestamp': 't4', 'type': 'response_item', 'payload': {'type': 'message', 'role': 'user',
+         'content': [{'type': 'input_image', 'image_url': 'https://example.com/a.png'}]}},
+        {'timestamp': 't5', 'type': 'event_msg', 'payload': {'type': 'agent_message', 'message': 'done'}},
+    ]
+
+
+@unittest.skipUnless(shutil.which('zstd'), 'needs the zstd program')
+class CodexTests(Base):
+    def codex_log(self, records, days_old=10, compress=True):
+        d = self.home / '.codex' / 'archived_sessions'
+        d.mkdir(parents=True, exist_ok=True)
+        plain = d / 'rollout-2026-11-01T00-00-00-x.jsonl'
+        plain.write_bytes(b''.join(json.dumps(r, ensure_ascii=False).encode() + b'\n' for r in records))
+        if not compress:
+            path = plain
+        else:
+            path = plain.with_name(plain.name + '.zst')
+            subprocess.run(['zstd', '-q', '-3', '--no-check', '--rm', '-o', str(path), str(plain)], check=True)
+        stamp = time.time() - days_old * 86400
+        os.utime(path, (stamp, stamp))
+        return path
+
+    def unpack(self, path):
+        return subprocess.run(['zstd', '-dc', str(path)], capture_output=True, check=True).stdout
+
+    def test_pictures_go_and_every_line_keeps_its_length(self):
+        p = self.codex_log(codex_lines())
+        before, size0, mtime0 = self.unpack(p), p.stat().st_size, p.stat().st_mtime_ns
+        rc, out = self.trim()
+        self.assertEqual(rc, 0, out)
+        after = self.unpack(p)
+        self.assertLess(p.stat().st_size, size0 // 10)
+        self.assertEqual(p.stat().st_mtime_ns, mtime0)
+        b, a = before.splitlines(True), after.splitlines(True)
+        self.assertEqual([len(x) for x in b], [len(x) for x in a])
+        self.assertNotIn(RANDOM_PICTURE.encode(), after)
+        self.assertIn(b'https://example.com/a.png', after)
+        text = alt.placeholder(alt.dt.date.today())
+        for old, new in zip(b, a):
+            want, _n = alt.strip_codex_images(json.loads(old), text)
+            self.assertEqual(json.loads(new), want)
+        self.assertEqual(after.count(text.encode()), 2)
+
+    def test_a_trimmed_log_is_left_alone_the_second_time(self):
+        p = self.codex_log(codex_lines())
+        self.trim()
+        data = p.read_bytes()
+        rc, out = self.trim()
+        self.assertEqual(p.read_bytes(), data)
+        self.assertIn('Trimmed 0 chat logs', out)
+
+    def test_plain_and_recent_codex_logs_are_not_touched(self):
+        p = self.codex_log(codex_lines(), compress=False)
+        data = p.read_bytes()
+        self.trim()
+        self.assertEqual(p.read_bytes(), data)
+        p.unlink()
+        q = self.codex_log(codex_lines(), days_old=1)
+        data = q.read_bytes()
+        self.trim()
+        self.assertEqual(q.read_bytes(), data)
+
+    def test_dry_run_estimates_and_changes_nothing(self):
+        p = self.codex_log(codex_lines())
+        data = p.read_bytes()
+        rc, out = self.run_cli('trim')
+        self.assertIn('Codex: 1 compressed chat logs', out)
+        self.assertEqual(p.read_bytes(), data)
+
+    def test_a_broken_line_leaves_the_whole_log_alone(self):
+        lines = codex_lines()
+        p = self.codex_log(lines)
+        raw = self.unpack(p) + b'{"payload": "data:image/ broken\n'
+        p.unlink()
+        plain = p.with_name(p.name[:-4])
+        plain.write_bytes(raw)
+        subprocess.run(['zstd', '-q', '--rm', '-o', str(p), str(plain)], check=True)
+        stamp = time.time() - 10 * 86400
+        os.utime(p, (stamp, stamp))
+        data = p.read_bytes()
+        rc, out = self.trim()
+        self.assertIn('not valid JSON', out)
+        self.assertEqual(p.read_bytes(), data)
+
+    def test_open_codex_log_is_skipped(self):
+        p = self.codex_log(codex_lines())
+        data = p.read_bytes()
+        rc, out = self.trim(open_paths={str(p)})
+        self.assertIn('a program has it open', out)
+        self.assertEqual(p.read_bytes(), data)
+
+    def test_without_zstd_codex_logs_are_left_alone(self):
+        p = self.codex_log(codex_lines())
+        data = p.read_bytes()
+        with mock.patch.object(alt, '_zstd', return_value=None):
+            rc, out = self.run_cli('trim')
+            self.assertIn('zstd program is not installed', out)
+            self.trim()
+        self.assertEqual(p.read_bytes(), data)
+
+    def test_a_line_that_would_grow_is_refused(self):
+        with self.assertRaises(alt.Skip):
+            alt.same_length_line(b'{"a":1}\n', {'a': 'much longer than before'})
 
 
 class ScanTests(Base):
